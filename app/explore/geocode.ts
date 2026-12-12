@@ -92,7 +92,7 @@ export async function searchNeighborhood(query: string): Promise<LookupResult> {
 
   const q = query.trim();
   if (!q) return { error: "Type a neighborhood or address." };
-  if (q.length > 100) return { error: "That's a bit long — try just the neighborhood." };
+  if (q.length > 100) return { error: "That's too long. Type just the neighborhood." };
 
   try {
     const params = new URLSearchParams({

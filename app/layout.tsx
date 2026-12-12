@@ -16,7 +16,7 @@ const newsreader = Newsreader({
 
 export const metadata: Metadata = {
   title: "OutNYC",
-  description: "Your next few hours in New York, planned for you: real places near you, open now, in an order you can walk.",
+  description: "Your next few hours in New York planned for you. Real places nearby, in an order you can walk.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

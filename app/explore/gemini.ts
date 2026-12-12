@@ -96,6 +96,8 @@ Give each stop a realistic number of minutes for that kind of place and what the
 
 For each stop, write a note of 1 to 3 short sentences saying specifically what to do there: what to order, see or try, and anything worth knowing. Be concrete and only say things you're confident are true about that place; if you don't know it well, describe what to do there in general terms.
 
+Write plainly, like a friend texting a suggestion. No hype or filler words (indulge, delicious, breathtaking, iconic, hidden gem, perfect, kickstart, escape, experience), no "highly rated" (the rating is shown already), no exclamation marks. The title is a plain short name with no colon.
+
 Reply with only JSON, no other text:
 {"title": string (max 8 words), "stops": [{"place": number, "minutes": number, "note": string (1–3 sentences: what to do there)}], "tip": string (one short practical tip for the whole outing)}`;
 }
