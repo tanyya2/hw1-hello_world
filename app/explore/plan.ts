@@ -1,7 +1,7 @@
 "use server";
 
 import { createClient } from "@/utils/supabase/server";
-import { fetchCategory, fetchMix, type Place } from "./google";
+import { GooglePlacesError, fetchCategory, fetchMix, type Place } from "./google";
 import { GOOGLE_LIMIT_ERROR, reserveGoogleRequests, type Reservation } from "./googleLimit";
 import { GeminiBusyError, MODELS, askGemini, buildPrompt, parsePlan, type GeminiAttempt, type GeminiPlan, type Model } from "./gemini";
 import { BUDGETS, CATEGORIES, RADII_MILES, STOPS, inNyc, type Category } from "./nyc";
@@ -87,6 +87,37 @@ function checkStops(plan: GeminiPlan | null, places: Place[], picked: Category[]
   return stops.length === Math.min(picked.length, max) ? { ...plan, stops } : null;
 }
 
+// The switch's name in More filters, so messages can point to it
+const OPEN_NOW = "Only places open now";
+const turnOffOpenNow = (openNow: boolean) => (openNow ? `, or turn off "${OPEN_NOW}" in More filters` : "");
+
+// Why Gemini's plan didn't pass checkStops: for the user (`message`) and the admin's log (`log`)
+function brokenRule(plan: GeminiPlan | null, places: Place[], picked: Category[], openNow: boolean) {
+  const label = (category: Category) => CATEGORIES[category].label;
+  if (!plan) {
+    return {
+      message: "The AI's answer came back broken, so there's no plan. Try again.",
+      log: "the reply wasn't a plan in JSON",
+    };
+  }
+  const kinds = plan.stops.map((stop) => places[stop.place - 1].category);
+  const got = `it picked ${kinds.length} ${kinds.length === 1 ? "stop" : "stops"} (${kinds.map(label).join(", ")})`;
+  const missing = picked.filter((category) => !kinds.includes(category));
+
+  // Categories picked and one of them left out (more than 4 picked: any 4 will do, so only the count matters)
+  if (picked.length > 0 && picked.length <= STOPS.max && missing.length > 0) {
+    const names = missing.map(label).join(" or ");
+    return {
+      message: `The AI couldn't fit a ${names} stop into the plan${openNow ? " with the places open now" : ""}. Try again or pick other categories${turnOffOpenNow(openNow)}.`,
+      log: `${got}; needed ${picked.map(label).join(", ")}`,
+    };
+  }
+  return {
+    message: `The AI picked only ${kinds.length} ${openNow ? "open " : ""}${kinds.length === 1 ? "place" : "places"} nearby, and a plan needs at least ${STOPS.min}. Try a bigger distance${turnOffOpenNow(openNow)}.`,
+    log: `${got}; needed ${picked.length === 0 ? `${STOPS.min}–${STOPS.max}` : Math.min(picked.length, STOPS.max)} stops`,
+  };
+}
+
 // A stop in Gemini's plan with its place
 type Pick = { stop: GeminiPlan["stops"][number]; place: Place };
 
@@ -167,7 +198,19 @@ async function logRequest(supabase: Supabase, input: PlanInput, result: PlanResu
       })
       .select("id")
       .single();
-    if (error) throw error;
+    if (error) {
+      // Still log that it happened, with only the basics and why the full log failed
+      console.error("generatePlan: logging failed, saving a short log instead", error);
+      const { error: shortError } = await supabase.from("generation_requests").insert({
+        status: "plan" in result ? "success" : "failed",
+        error: ["error" in result ? result.error : null, log.reason && `Reason: ${log.reason}`, `Full log failed: ${error.message}`]
+          .filter(Boolean)
+          .join("\n"),
+        duration_ms: ms,
+      });
+      if (shortError) throw shortError;
+      return;
+    }
     if (attempts.length === 0) return;
     const { error: responsesError } = await supabase.from("llm_responses").insert(
       attempts.map((attempt) => ({
@@ -190,7 +233,7 @@ async function logRequest(supabase: Supabase, input: PlanInput, result: PlanResu
 function notReserved(reservation: Exclude<Reservation, "ok">, log: RunLog): PlanResult {
   if (reservation === "limit") return { error: GOOGLE_LIMIT_ERROR };
   log.reason = `Couldn't check the Google limit: ${reservation.error}`;
-  return { error: "Couldn't make a plan right now. Try again in a moment." };
+  return { error: "Couldn't check today's search limit, so no plan was made. Try again in a moment." };
 }
 
 async function makePlan(supabase: Supabase, input: PlanInput, log: RunLog): Promise<PlanResult> {
@@ -252,7 +295,7 @@ async function makePlan(supabase: Supabase, input: PlanInput, log: RunLog): Prom
       (missing.length ? `; extra search for ${missing.map((category) => CATEGORIES[category].label).join(", ")}` : "");
     if (places.length === 0) {
       log.reason = foundNote;
-      return { error: `Nothing ${openNow ? "open " : ""}nearby right now. Try a bigger distance or other categories.` };
+      return { error: `Nothing ${openNow ? "open " : ""}nearby right now. Try a bigger distance or other categories${turnOffOpenNow(openNow)}.` };
     }
 
     const empty = missingFrom(places);
@@ -260,14 +303,14 @@ async function makePlan(supabase: Supabase, input: PlanInput, log: RunLog): Prom
       const names = empty.map((category) => CATEGORIES[category].label).join(" or ");
       log.reason = foundNote;
       return {
-        error: `No ${openNow ? "open " : ""}${names} places nearby. Try a bigger distance${openNow ? " or turn off Open now" : ""}.`,
+        error: `No ${openNow ? "open " : ""}${names} places nearby. Try a bigger distance${turnOffOpenNow(openNow)}.`,
       };
     }
     const picked = chosen.filter((category) => places.some((place) => place.category === category));
     // More than 4 picked, but only one of them has places nearby: that's not a plan either
     if (picked.length === 1) {
       log.reason = foundNote;
-      return { error: `Not enough ${openNow ? "open " : ""}places nearby. Try a bigger distance or other categories.` };
+      return { error: `Not enough ${openNow ? "open " : ""}places nearby. Try a bigger distance or other categories${turnOffOpenNow(openNow)}.` };
     }
 
     // Open now on: the plan starts now, "Friday 8:30 PM" in New York (the server's clock may be
@@ -287,7 +330,10 @@ async function makePlan(supabase: Supabase, input: PlanInput, log: RunLog): Prom
     // every stop open, ask once more (telling it which places close too soon)
     const models = await loadModels(supabase);
     let reply = await askGemini(prompt, attempts, models);
-    let result = checkStops(parsePlan(reply.text, places.length), places, picked);
+    let parsed = parsePlan(reply.text, places.length);
+    let result = checkStops(parsed, places, picked);
+    // What was wrong with the first reply, for the log
+    const firstBroken = result ? null : brokenRule(parsed, places, picked, openNow).log;
     let picks = result && walkingOrder({ lat, lon }, picksOf(result, places), placeOf, fits);
     if (!picks) {
       const tooSoon = result ? closingTooSoon(walkingOrder({ lat, lon }, picksOf(result, places), placeOf)!, startedAt) : [];
@@ -296,17 +342,23 @@ async function makePlan(supabase: Supabase, input: PlanInput, log: RunLog): Prom
         prompt += `\n\nThese places close before the outing would be over there, so don't pick them: ${numbers}.`;
       }
       reply = await askGemini(prompt, attempts, models);
-      result = checkStops(parsePlan(reply.text, places.length), places, picked);
+      parsed = parsePlan(reply.text, places.length);
+      result = checkStops(parsed, places, picked);
       picks = result && walkingOrder({ lat, lon }, picksOf(result, places), placeOf, fits);
     }
     if (!result) {
       console.error("generatePlan: unusable Gemini reply", reply.text);
-      log.reason = "Gemini's reply broke the plan rules twice (wrong number of stops, a missing category or not JSON). Its replies are in LLM responses.";
-      return { error: "Couldn't make a plan this time. Try again." };
+      const broken = brokenRule(parsed, places, picked, openNow);
+      log.reason =
+        `Gemini's reply broke the plan rules twice. ${firstBroken ? `First try: ${firstBroken}. ` : ""}Second try: ${broken.log}. ` +
+        `${foundNote}. Its replies are in LLM responses.`;
+      return { error: broken.message };
     }
     if (!picks) {
-      log.reason = "Twice, a stop in Gemini's plan closed before the outing would be over there, in every walking order.";
-      return { error: "Places nearby close too soon for a full plan. Try other categories or turn off Open now." };
+      log.reason = `Twice, a stop in Gemini's plan closed before the outing would be over there, in every walking order. ${foundNote}.`;
+      return {
+        error: `The places open nearby close too soon for a full plan right now. Pick other categories or fewer of them${turnOffOpenNow(true)}.`,
+      };
     }
     // What we store: place id and name, plus Gemini's text
     const content: PlanContent = {
@@ -342,7 +394,7 @@ async function makePlan(supabase: Supabase, input: PlanInput, log: RunLog): Prom
     if (error) {
       console.error("generatePlan: saving failed", error);
       log.reason = `Saving the plan failed: ${error.message}`;
-      return { error: "Couldn't save your plan. Try again." };
+      return { error: "Your plan was made but couldn't be saved. Try again." };
     }
 
     // Shown right away, with Google's details for each stop (not stored)
@@ -360,6 +412,14 @@ async function makePlan(supabase: Supabase, input: PlanInput, log: RunLog): Prom
     console.error("generatePlan:", err);
     log.reason = (err instanceof Error ? err.message : String(err)).slice(0, 2000);
     if (err instanceof GeminiBusyError) return { error: "The AI is out of free requests for today. Try again tomorrow." };
-    return { error: "Couldn't make a plan right now. Try again in a moment." };
+    if (err instanceof GooglePlacesError) {
+      return {
+        error:
+          err.status >= 500
+            ? "Google Maps didn't answer, so we couldn't find places. Try again in a moment."
+            : "Google Maps turned down the place search. Try again later.",
+      };
+    }
+    return { error: "Something went wrong on our side while making the plan. Try again in a moment." };
   }
 }

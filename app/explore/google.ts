@@ -25,6 +25,16 @@ const FIELDS = [
 export const METERS_PER_MILE = 1609.34;
 
 // Google's content may only be shown, not stored (except the place id)
+// Google's place search failed (status: Google's HTTP status)
+export class GooglePlacesError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export type Place = {
   id: string;
   name: string;
@@ -102,7 +112,7 @@ async function searchNearby(
     await new Promise((resolve) => setTimeout(resolve, 500));
     res = await request();
   }
-  if (!res.ok) throw new Error(`Google Places ${res.status}: ${await res.text()}`);
+  if (!res.ok) throw new GooglePlacesError(res.status, `Google Places ${res.status}: ${await res.text()}`);
   const data: { places?: GooglePlace[] } = await res.json();
   return (data.places ?? []).filter((place) => place.displayName?.text);
 }
